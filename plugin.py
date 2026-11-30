@@ -1,5 +1,5 @@
 """
-<plugin key="OTGWMqttClient" name="OTGW MqttClient" version="0.0.3">
+<plugin key="OTGWMqttClient" name="OTGW MqttClient" version="1.0.0">
     <params>
         <param field="Address" label="MQTT Server address" width="300px" required="true" default="127.0.0.1"/>
         <param field="Port" label="MQTT Server Port" width="300px" required="true" default="1883"/>
@@ -12,18 +12,8 @@
 </plugin>
 """
 import Domoticz
-import json
-import os
-import time
-from requests import get
-from requests import post
 
-from datetime import datetime
-from itertools import count, filterfalse
-
-import re
-import traceback
-
+from discovery import get_discovery_fields
 from mqtt import MqttClientSH2
 
 
@@ -39,9 +29,21 @@ class BasePlugin:
         self.otgw_topic = Parameters['Mode3'].strip()
         self.otgwserveraddress = Parameters['Mode1'].strip()
         self.mqttserveraddress = Parameters['Address'].strip()
-        self.mqttserverport = Parameters['Port'].strip()
+        self.mqttserverport = str(Parameters['Port']).strip()
+        self.mqttusername = Parameters.get('Username', '').strip()
+        self.mqttpassword = Parameters.get('Password', '')
 
-        self.mqttClient = MqttClientSH2(self.mqttserveraddress, self.mqttserverport, "", self.onMQTTConnected, self.onMQTTDisconnected, self.onMQTTPublish, self.onMQTTSubscribed)
+        self.mqttClient = MqttClientSH2(
+            self.mqttserveraddress,
+            self.mqttserverport,
+            "",
+            self.onMQTTConnected,
+            self.onMQTTDisconnected,
+            self.onMQTTPublish,
+            self.onMQTTSubscribed,
+            self.mqttusername,
+            self.mqttpassword
+        )
 
         Domoticz.Debug("Started Heartbeat")
         Domoticz.Heartbeat(10)
@@ -49,39 +51,41 @@ class BasePlugin:
     def createDevices(self):
         Domoticz.Debug("Filler")
 
-    def getConfigItem(self, Key=None, Default={}):
-        Value = Default
+    def getConfigItem(self, Key=None, Default=None):
         try:
-            Config = Domoticz.Configuration()
-            if (Key != None):
-                Value = Config[Key] # only return requested key if there was one
-            else:
-                Value = Config      # return the whole configuration if no key
-        except KeyError:
-            Value = Default
+            config = Domoticz.Configuration()
+            if Key is not None:
+                return config.get(Key, Default)
+            return config
         except Exception as inst:
-            Domoticz.Error("Domoticz.Configuration read failed: '"+str(inst)+"'")
-        return Value
-    
+            Domoticz.Error("Domoticz.Configuration read failed: '{}'".format(inst))
+            return {} if Key is None else Default
+
     def setConfigItem(self, Key=None, Value=None):
-        Config = {}
         try:
-            Config = Domoticz.Configuration()
-            if (Key != None):
-                Config[Key] = Value
+            config = Domoticz.Configuration()
+            if Key is not None:
+                config[Key] = Value
             else:
-                Config = Value  # set whole configuration if no key specified
-            Domoticz.Configuration(Config)
+                config = Value
+            Domoticz.Configuration(config)
+            return config
         except Exception as inst:
-            Domoticz.Error("Domoticz.Configuration operation failed: '"+str(inst)+"'")
-        return Config
+            Domoticz.Error("Domoticz.Configuration operation failed: '{}'".format(inst))
+            return {}
 
     def onDeviceRemoved(self, Unit):
-        Domoticz.Debug('Device Removed: {0}'.format(Unit))
+        unit = str(Unit)
+        Domoticz.Debug('Device Removed: {}'.format(Unit))
+        config = self.getConfigItem()
+        for key in (unit, unit + 'top', unit + 'cmd'):
+            config.pop(key, None)
+        self.setConfigItem(Value=config)
 
     def onStop(self):
         Domoticz.Debug("Stopping")
-#        self.mqttClient.loop_stop()
+        if self.mqttClient is not None:
+            self.mqttClient.close()
 
     def onConnect(self, Connection, Status, Description):
        if self.mqttClient is not None:
@@ -107,17 +111,12 @@ class BasePlugin:
                 Domoticz.Error(str(e))
 
 
-    def firstFreeUnit(self):
-        for x in range(1,255):
-            if not (x in Devices):
-#                Domoticz.Debug(str(x))
-                return x
+    def firstFreeUnit(self, is_climate=False):
+        last_unit = 255 if is_climate else 254
+        for unit in range(1, last_unit + 1):
+            if unit not in Devices:
+                return unit
         return -1
-
-    def sendCommand(self, command):
-        url = 'http://{0}/api/v1/otgw/command/{1}'.format(self.otgwserveraddress, command)
-        ret = post(url)
-        Domoticz.Debug(ret.text)
 
     def onMQTTConnected(self):
        if self.mqttClient is not None:
@@ -131,126 +130,110 @@ class BasePlugin:
         Domoticz.Debug("onMQTTSubscribed")
 
     def onMQTTPublish(self, topic, message): # process incoming MQTT statuses
-        if '/config' in topic:
-            data = message
+        if '/config' not in topic:
+            config = self.getConfigItem()
+            for unit_key, state_topic in config.items():
+                if not str(unit_key).isdigit():
+                    continue
+                if topic != state_topic:
+                    continue
 
-            if "dev" in data: # from 0.8.0
-                if "climate" in topic:
-                    state_topic = data['temp_stat_t']
-                else:
-                    state_topic = data['stat_t']
-#                Domoticz.Debug(data['dev']['name'])
-                deviceName = data['name'] #.split('/')[1]
+                unit = int(unit_key)
+                if unit not in Devices:
+                    continue
 
-            else:
-                state_topic = data['state_topic']
-                deviceName = data['name'] #.split('/')[1]
+                s_value = str(message)
+                n_value = 0
+                if s_value.upper() in ('ON', 'TRUE', '1'):
+                    s_value = '100'
+                    n_value = 1
+                elif s_value.upper() in ('OFF', 'FALSE', '0'):
+                    s_value = '0'
+                    n_value = 0
 
+                if Devices[unit].sValue != s_value:
+                    Devices[unit].Update(n_value, s_value)
+                return
+            return
 
+        fields = get_discovery_fields(topic, message)
+        if fields is None:
+            Domoticz.Debug('Ignoring incomplete or unsupported discovery message: {}'.format(topic))
+            return
 
-            for tempDev in self.getConfigItem().keys():
-                if state_topic == self.getConfigItem(tempDev):
-                    Domoticz.Debug('Device already exists: {0}' .format(deviceName))
-                    return
+        state_topic = fields['state_topic']
+        device_name = fields['name']
+        config = self.getConfigItem()
 
-
-            isBinary = "binary_sensor" in topic
-            hasDeviceClass = "device_class" in data
-            hasUnitOfMeasurement = "unit_of_measurement" in data
-            isClimate = "climate" in topic
-
-            if isBinary:
-                deviceType = 'Switch'
-            elif isClimate:
-               deviceType = 'Climate'
-               cmdTopic = data['temp_cmd_t']
-               cmdCommand = data['temp_cmd_tpl'].split('=')[0]
-            elif 'TrSet' in topic:
-                return # temporariy work around to get the Thermostat Entry
-            elif hasDeviceClass:
-                deviceType = data['device_class']
-            else:
-                unitMes = data['unit_of_measurement']
-                if unitMes == '%':
-                    deviceType = 'Percentage'
-                elif unitMes == 'l/min':
-                    deviceType = 'Waterflow'
-                elif unitMes == 'bar':
-                    deviceType = 'Pressure'
-                else:
-                    deviceType = 'Counter'
-
-            if hasDeviceClass:
-#                if data['device_class'] == 'temperature' and 'set' in state_topic.lower():
- #                   deviceType = 'Thermostat'
-                if data['device_class'] == 'temperature':
-                    deviceType = 'Temperature'
-
-
-            freeUnit = self.firstFreeUnit()
-
-            if freeUnit == -1:
-                Domotic.Log("Too Many Devices")
+        for unit_key, mapped_topic in config.items():
+            if str(unit_key).isdigit() and mapped_topic == state_topic:
+                Domoticz.Debug('Device already exists: {}'.format(device_name))
                 return
 
-            Domoticz.Debug("Creating Device " + deviceName)
-            typeNames = ['Percentage', 'Waterflow', 'Pressure', 'Temperature', 'Switch']
-            if deviceType in typeNames:
-                Domoticz.Device(Name=deviceName, Used=0, Unit=freeUnit, TypeName=deviceType, Description=state_topic).Create()
-                self.setConfigItem(str(freeUnit), state_topic)
-            elif deviceType == 'Counter':
-                Options={'Custom':'1;#'}
-                Domoticz.Device(Name=deviceName, Unit=freeUnit, Type=243, Subtype=31, Used=0, Description=state_topic, Options=Options).Create()
-                self.setConfigItem(str(freeUnit), state_topic)
-            elif deviceType == 'Climate':
-                Domoticz.Device(Name=deviceName, Unit=freeUnit, Type=242, Subtype=1, Used=0, Description=state_topic).Create()
-                self.setConfigItem(str(freeUnit), state_topic)
-                self.setConfigItem(str(freeUnit)+'top', cmdTopic)
-                self.setConfigItem(str(freeUnit)+'cmd', cmdCommand)
+        device_type = fields['type']
+        free_unit = self.firstFreeUnit(is_climate=(device_type == 'Climate'))
+        if free_unit == -1:
+            if not getattr(self, '_device_limit_logged', False):
+                Domoticz.Error('Domoticz device limit reached; skipping additional discovery devices')
+                self._device_limit_logged = True
+            return
 
-            else:
-                Domoticz.Debug("Unknown Device")
+        Domoticz.Debug('Creating Device {}'.format(device_name))
 
+        if device_type in ('Percentage', 'Waterflow', 'Pressure', 'Temperature', 'Switch'):
+            Domoticz.Device(
+                Name=device_name,
+                Used=0,
+                Unit=free_unit,
+                TypeName=device_type,
+                Description=state_topic
+            ).Create()
+        elif device_type == 'Counter':
+            Domoticz.Device(
+                Name=device_name,
+                Unit=free_unit,
+                Type=243,
+                Subtype=31,
+                Used=0,
+                Description=state_topic,
+                Options={'Custom': '1;#'}
+            ).Create()
+        elif device_type == 'Climate':
+            Domoticz.Device(
+                Name=device_name,
+                Unit=free_unit,
+                Type=242,
+                Subtype=1,
+                Used=0,
+                Description=state_topic
+            ).Create()
+            self.setConfigItem(str(free_unit) + 'top', fields['command_topic'])
+            self.setConfigItem(str(free_unit) + 'cmd', fields['command'])
         else:
-#            Domoticz.Debug(message)
-            for tempDev2 in self.getConfigItem().keys():
-                if topic == self.getConfigItem(tempDev2):
-                    Domoticz.Debug("Config found: " + self.getConfigItem(tempDev2))
-                    if int(tempDev2) in Devices:
-                        sValue = str(message)
-                        nValue = 0
-                        curr_sValue = Devices[int(tempDev2)].sValue
+            Domoticz.Debug('Unknown device type: {}'.format(device_type))
+            return
 
-                        if sValue == "ON":
-                            sValue = "100"
-                            nValue = 1
-
-                        if sValue == "OFF":
-                            sValue = "0"
-                            nValue = 0
-
-                        if curr_sValue != sValue:
-                            Devices[int(tempDev2)].Update(nValue, sValue)
-                    break
+        if fields['command_topic']:
+            self.setConfigItem(str(free_unit) + 'top', fields['command_topic'])
+            self.setConfigItem(str(free_unit) + 'cmd', fields['command'])
+        self.setConfigItem(str(free_unit), state_topic)
 
     def onCommand(self, Unit, Command, Level, Hue):
-        Domoticz.Debug("Command: Unit: {0}; Command {1}; Level {2}; Hue {3}".format(Unit,Command,Level,Hue))
-        #Domoticz.Debug('{0} : {1}'.format(Unit ,Devices[Unit].Description))
-        devTopic = self.getConfigItem(str(Unit))
-        cmdTopic = self.getConfigItem(str(Unit)+'top')
-        cmdCommand = self.getConfigItem(str(Unit)+'cmd')
+        Domoticz.Debug("Command: Unit: {0}; Command {1}; Level {2}; Hue {3}".format(
+            Unit, Command, Level, Hue))
 
-        self.mqttClient.publish(cmdTopic ,cmdCommand + '={0}'.format(str(Level)))
+        cmdTopic = self.getConfigItem(str(Unit) + 'top', '')
+        cmdCommand = self.getConfigItem(str(Unit) + 'cmd', '')
+        if not cmdTopic:
+            Domoticz.Debug("No MQTT command topic configured for Unit {}".format(Unit))
+            return
 
+        value = str(Level)
+        if Command.upper() in ('ON', 'OFF'):
+            value = '1' if Command.upper() == 'ON' else '0'
+        payload = cmdCommand + '=' + value if cmdCommand else value
+        self.mqttClient.publish(cmdTopic, payload)
         
-#        if len(devTopic) > 5:
- #           if devTopic[-5:] == 'TrSet':
-  #              self.mqttClient.publish(self.otgw_topic + '/command', 'TT={0}'.format(str(Level)))
-   #             devTopic = devTopic.split('/')[1] # remove OTGW/
-    #        else:
-     #           Domoticz.Debug(devTopic)
-      #  else:
-       #     Domoticz.Debug("Command aborted, device has no valid MQTT Topic")
         return #something wrong with the MQTT Topic
 
 
@@ -286,6 +269,6 @@ def onMessage(Connection, Data):
     _plugin.onMessage(Connection, Data)
 
 
-def onDeviceRemoved():
+def onDeviceRemoved(Unit):
     global _plugin
-    _plugin.onDeviceRemoved()
+    _plugin.onDeviceRemoved(Unit)
